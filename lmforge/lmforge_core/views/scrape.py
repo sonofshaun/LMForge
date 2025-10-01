@@ -4,9 +4,11 @@ from rest_framework import status
 import requests
 import json
 from bs4 import BeautifulSoup
+from ..utils.bs4_cleaner import clean_html_bytes
 from django.shortcuts import render
 from openpyxl import load_workbook
 from io import BytesIO
+import re
 from ..models.scraped_data import ScrapedData  # Import the model to save data
 import pdfplumber
 import markdown
@@ -51,22 +53,12 @@ class ScrapeDataView(APIView):
             scraped_content = response.content.decode('utf-8')  # Decode plain text content
 
         elif 'text/html' in content_type:
-            file_type = 'html'
-            soup = BeautifulSoup(response.content, 'html.parser')
+            cleaned = clean_html_bytes(response.content, url)
+            # Save as plain text (cleaned) so downstream LLMs get good input
+            file_type = 'text'
+            scraped_content = cleaned["body"]
+            page_title = cleaned["title"]
 
-            for script in soup(["script", "style", "meta", "noscript"]):
-                script.extract()
-
-            main_content = soup.find("article")  
-            if not main_content:
-                main_content = soup.find("div", {"class": "content"}) 
-            
-            if main_content:
-                scraped_content = main_content.get_text(separator="\n", strip=True)  
-            else:
-                scraped_content = soup.get_text(separator="\n", strip=True) 
-
-            scraped_content = "\n".join([line.strip() for line in scraped_content.split("\n") if line.strip()])
 
         elif 'text/csv' in content_type or 'application/csv' in content_type:
             file_type = 'csv'
