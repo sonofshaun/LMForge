@@ -1,14 +1,17 @@
+import re
+import logging
+from ..utils.bs4_cleaner import clean_html_bytes
+
+logger = logging.getLogger(__name__)
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 import requests
 import json
 from bs4 import BeautifulSoup
-from ..utils.bs4_cleaner import clean_html_bytes
 from django.shortcuts import render
 from openpyxl import load_workbook
 from io import BytesIO
-import re
 from ..models.scraped_data import ScrapedData  # Import the model to save data
 import pdfplumber
 import markdown
