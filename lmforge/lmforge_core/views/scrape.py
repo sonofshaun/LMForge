@@ -56,49 +56,47 @@ class ScrapeDataView(APIView):
             scraped_content = response.content.decode('utf-8')  # Decode plain text content
 
         elif 'text/html' in content_type:
-            # Be polite / avoid blocks
+            # Use a browsery UA to avoid bot/alt pages
             headers = {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
                 )
             }
-
-            # If response came from an earlier requests.get without headers,
-            # re-fetch once with headers (some sites vary response).
             try:
-                if not response.headers.get("Content-Type", "").lower().startswith("text/html"):
-                    response = requests.get(url, headers=headers, timeout=30)
+                # Re-fetch once with headers (safer for enterprise sites)
+                response = requests.get(url, headers=headers, timeout=30)
             except Exception as e:
-                logger.exception("Re-fetch with headers failed")
+                logger.exception("Refetch with headers failed")
                 return Response({'error': f'HTTP fetch failed: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-            file_type = 'text'  # we save cleaned plain text for LLMs
+            # Keep file_type as 'html' to match your previous behavior in the UI
+            file_type = 'html'
 
             try:
+                # Clean to LLM-ready plain text
                 cleaned = clean_html_bytes(response.content, url)
-                scraped_content = cleaned.get("body", "").strip()
-                # normalize blank lines
+                scraped_content = (cleaned.get("body") or "").strip()
                 scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
 
-                # carry a title if your model requires/uses it later
-                page_title = cleaned.get("title", "").strip()
-                if not page_title:
-                    # fall back to user-provided title field (if present)
-                    page_title = request.data.get("title", "") or "Scraped Page"
+                # Title precedence: user input > page title > fallback
+                page_title = (cleaned.get("title") or "").strip()
+                user_title = (request.data.get("title") or "").strip()
+                title = user_title or page_title or "Scraped Page"
 
-                # if your code later references `title`, ensure it's set
-                title = page_title
+                # Keep original HTML as bytes (optional but nice to have)
+                raw_html_bytes = response.content
 
             except Exception as e:
-                # Never 500 because of cleaner; fall back to raw soup extraction
-                logger.exception("Cleaner failed, falling back to simple soup: %s", e)
+                # Never 500 because of the cleaner — fall back to basic soup
+                logger.exception("Cleaner failed; falling back to simple soup: %s", e)
                 soup = BeautifulSoup(response.content, 'html.parser')
-                for tag in soup(["script", "style", "meta", "noscript"]):
-                    tag.extract()
-                scraped_content = soup.get_text("\n", strip=True)
-                scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
-                title = request.data.get("title", "") or (soup.title.get_text(" ", strip=True) if soup.title else "Scraped Page")
+                for t in soup(["script","style","meta","noscript"]):
+                    t.extract()
+                scraped_content = re.sub(r"\n{3,}", "\n\n", soup.get_text("\n", strip=True))
+                user_title = (request.data.get("title") or "").strip()
+                title = user_title or (soup.title.get_text(" ", strip=True) if soup.title else "Scraped Page")
+                raw_html_bytes = response.content
 
 
 
@@ -121,10 +119,11 @@ class ScrapeDataView(APIView):
         # Save the scraped data to the database
         scraped_data = ScrapedData.objects.create(
             url=url,
-            file_type=file_type,
-            content=scraped_content if scraped_content else None,  # Store text content if available
-            binary_content=binary_content if binary_content else None,  # Store binary content if available
-            title = title
+            file_type=file_type,          # 'html'
+            content=scraped_content,      # CLEAN TEXT goes here
+            binary_content=raw_html_bytes, # ORIGINAL HTML here (optional but recommended)
+            pdf_file=None,
+            title=title                   # USER TITLE wins
         )
 
         # return Response({'success': f'Successfully saved data from {url} to the database.'}, status=status.HTTP_200_OK)
