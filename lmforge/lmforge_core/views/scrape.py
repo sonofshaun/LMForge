@@ -53,11 +53,50 @@ class ScrapeDataView(APIView):
             scraped_content = response.content.decode('utf-8')  # Decode plain text content
 
         elif 'text/html' in content_type:
-            cleaned = clean_html_bytes(response.content, url)
-            # Save as plain text (cleaned) so downstream LLMs get good input
-            file_type = 'text'
-            scraped_content = cleaned["body"]
-            page_title = cleaned["title"]
+            # Be polite / avoid blocks
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+                )
+            }
+
+            # If response came from an earlier requests.get without headers,
+            # re-fetch once with headers (some sites vary response).
+            try:
+                if not response.headers.get("Content-Type", "").lower().startswith("text/html"):
+                    response = requests.get(url, headers=headers, timeout=30)
+            except Exception as e:
+                logger.exception("Re-fetch with headers failed")
+                return Response({'error': f'HTTP fetch failed: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+            file_type = 'text'  # we save cleaned plain text for LLMs
+
+            try:
+                cleaned = clean_html_bytes(response.content, url)
+                scraped_content = cleaned.get("body", "").strip()
+                # normalize blank lines
+                scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
+
+                # carry a title if your model requires/uses it later
+                page_title = cleaned.get("title", "").strip()
+                if not page_title:
+                    # fall back to user-provided title field (if present)
+                    page_title = request.data.get("title", "") or "Scraped Page"
+
+                # if your code later references `title`, ensure it's set
+                title = page_title
+
+            except Exception as e:
+                # Never 500 because of cleaner; fall back to raw soup extraction
+                logger.exception("Cleaner failed, falling back to simple soup: %s", e)
+                soup = BeautifulSoup(response.content, 'html.parser')
+                for tag in soup(["script", "style", "meta", "noscript"]):
+                    tag.extract()
+                scraped_content = soup.get_text("\n", strip=True)
+                scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
+                title = request.data.get("title", "") or (soup.title.get_text(" ", strip=True) if soup.title else "Scraped Page")
+
 
 
         elif 'text/csv' in content_type or 'application/csv' in content_type:
