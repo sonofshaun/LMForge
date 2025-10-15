@@ -140,20 +140,36 @@ def _post_filter_lines(lines):
 
 
 def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
+    """
+    Universal HTML cleaner for any website.
+    Extracts the main article text, removes ads, rails, footers, and other junk.
+    Designed to produce clean, model-ready text.
+    """
     soup = BeautifulSoup(html_bytes, "html.parser")
 
-    # Remove obvious noise
-    for t in soup(["script","style","noscript","template","svg","iframe"]):
+    # --- Remove non-content elements early ---
+    for t in soup(["script", "style", "noscript", "template", "svg", "iframe", "meta", "header", "footer"]):
         t.decompose()
     for c in soup.find_all(string=lambda s: isinstance(s, Comment)):
         c.extract()
-    for t in soup.find_all(True):
-        if _looks_junk(t):
-            t.decompose()
 
+    # --- Identify the densest content block ---
     main = _densest_block(soup)
+    if not main:
+        main = soup.body or soup
 
-    # --- HARD CUTOFF: delete rails/promos starting at the nearest child of MAIN ---
+    # --- Nuke sidebar / rail / ads containers ---
+    junk_selectors = [
+        "[role='complementary']", "[data-testid='rail']",
+        ".sidebar", ".side-rail", ".rail", ".related", ".recommended",
+        ".promo", ".ads", ".ad-container", ".newsletter", ".cookie-banner",
+        ".outbrain", ".taboola", ".share", ".footer", ".disclaimer",
+    ]
+    for sel in junk_selectors:
+        for el in main.select(sel):
+            el.decompose()
+
+    # --- Heuristic cutoff: remove trailing junk sections ---
     def _txt(el):
         try:
             return el.get_text(" ", strip=True).lower()
@@ -161,97 +177,86 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
             return ""
 
     RAIL_MARKERS = [
-        "latest ai news", "mixture of experts", "newsletter", "subscribe",
-        "related", "related content", "related solutions",
-        "resources", "report", "training", "video", "ebook", "guide",
-        "footnotes", "take the next step", "further reading",
-        "you may also like", "sponsored"
+        "latest news", "mixture of experts", "related", "resources",
+        "report", "training", "video", "ebook", "guide", "footnotes",
+        "take the next step", "further reading", "you may also like",
+        "sponsored", "newsletter", "subscribe", "read the report",
+        "read the ebook", "watch all episodes", "explore the series"
     ]
 
-    def _first_marker_main_child(main):
-        for el in main.descendants:                     # search ANY tag
-            if not getattr(el, "name", None):
-                continue
-            if not el.get_text(strip=True):
-                continue
-            if any(m in _txt(el) for m in RAIL_MARKERS):
-                # climb to the nearest ancestor that is a DIRECT child of MAIN
-                anc = el
-                while anc is not None and anc.parent is not main:
-                    anc = anc.parent
-                return anc or el
-        return None
+    cut_node = None
+    for el in main.descendants:
+        if not getattr(el, "name", None):
+            continue
+        if not el.get_text(strip=True):
+            continue
+        low = _txt(el)
+        if any(m in low for m in RAIL_MARKERS):
+            # Ascend to direct main child
+            anc = el
+            while anc and anc.parent is not main:
+                anc = anc.parent
+            cut_node = anc or el
+            break
 
-    cut = _first_marker_main_child(main)
-    if cut is not None:
-        # remove that main-child and all following siblings under MAIN
-        node = cut
-        while node is not None:
-            nxt = node.next_sibling
+    if cut_node:
+        cur = cut_node
+        while cur:
+            nxt = cur.next_sibling
             try:
-                node.decompose()
+                cur.decompose()
             except Exception:
                 pass
-            node = nxt
+            cur = nxt
 
-    # extra sweep within main
-    for t in main.find_all(True):
-        if _looks_junk(t):
-            t.decompose()
-    # Remove common side-rails/promos if present
-    for selector in [
-        "[role='complementary']",
-        "[data-testid='rail']",
-        ".related-content", ".recommended", ".promo", ".newsletter"
-    ]:
-        for el in main.select(selector):
+    # --- Extra deep clean inside MAIN ---
+    for el in main.find_all(True):
+        if _looks_junk(el):
             el.decompose()
 
-    # Convert UL>LI to bullets; unwrap anchors
+    # --- Normalize structure ---
+    # Convert <ul><li> lists to text bullets
     for ul in main.find_all("ul"):
-        items = []
-        for li in ul.find_all("li", recursive=False):
-            txt = li.get_text(" ", strip=True)
-            if txt:
-                items.append(f"- {txt}")
-        if items:
-            ul.replace_with("\n".join(items))
+        items = [f"- {li.get_text(' ', strip=True)}" for li in ul.find_all("li", recursive=False)]
+        ul.replace_with("\n".join([i for i in items if i]))
+
+    # Unwrap links
     for a in main.find_all("a"):
         a.replace_with(a.get_text(" ", strip=True))
 
-    # Keep only headings/paragraphs
-    allowed = {"h1","h2","h3","h4","p"}
+    # Keep only meaningful tags
+    allowed = {"h1", "h2", "h3", "h4", "p"}
     for t in list(main.find_all(True)):
         if t.name not in allowed:
             t.unwrap()
 
-    # Linearize
+    # --- Linearize to lines ---
     lines = []
     for node in main.children:
         name = getattr(node, "name", None)
-        if name in {"h1","h2","h3","h4"}:
-            lines.append(node.get_text(" ", strip=True))
-            lines.append("")
+        if name in {"h1", "h2", "h3", "h4"}:
+            text = node.get_text(" ", strip=True)
+            if text:
+                lines.append(text)
+                lines.append("")
         elif name == "p":
-            txt = node.get_text(" ", strip=True)
-            if txt:
-                lines.append(txt)
+            text = node.get_text(" ", strip=True)
+            if text:
+                lines.append(text)
         elif isinstance(node, str):
-            txt = node.strip()
-            if txt:
-                lines.append(txt)
+            text = node.strip()
+            if text:
+                lines.append(text)
 
-        # --- FRONT TRIM: drop top boilerplate until we hit the first real paragraph ---
+    # --- Trim top boilerplate ---
     def _is_real_para(s: str) -> bool:
-        # consider it "real body" if it has 120+ chars or >= 20 words
         s2 = s.strip()
-        return (len(s2) >= 120) or (len(s2.split()) >= 20)
+        return len(s2) >= 120 or len(s2.split()) >= 20
 
-    leadout = []
+    cleaned_lines = []
     started = False
     for ln in lines:
         if not started:
-            # skip known boilerplate at the top
             low = ln.strip().lower()
             if (
                 not ln.strip() or
@@ -259,34 +264,30 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
                 "share" in low or
                 "link copied" in low or
                 "subscribe" in low or
-                low == "ibm think" or
+                "ibm think" in low or
                 len(low) <= 3
             ):
                 continue
             if _is_real_para(ln):
                 started = True
-                leadout.append(ln)
+                cleaned_lines.append(ln)
             else:
-                # keep headings that are likely part of the article title
                 if ln == ln.title() or ln.isupper():
-                    leadout.append(ln)
-                # else drop as preface noise
+                    cleaned_lines.append(ln)
         else:
-            leadout.append(ln)
+            cleaned_lines.append(ln)
 
-    lines = leadout
-
-
-    lines = [_collapse_ws(x) for x in lines]
-    lines = _post_filter_lines(lines)            # <-- this MUST be here
+    lines = [_collapse_ws(x) for x in cleaned_lines]
+    lines = _post_filter_lines(lines)
     body = _collapse_ws("\n".join(lines))
 
-
+    # --- Metadata ---
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    title = re.sub(r"\s+\|\s+.*$", "", title)  # drop site suffixes
+    title = re.sub(r"\s+\|\s+.*$", "", title)
     site = urlparse(url).netloc
 
     return {"title": title, "site": site, "url": url, "body": body}
+
 
 def clean_plaintext_anysite(text: str) -> str:
     """

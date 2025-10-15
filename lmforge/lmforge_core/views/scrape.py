@@ -80,6 +80,12 @@ class ScrapeDataView(APIView):
                 scraped_content = cleaned["body"].strip()
                 scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
 
+                before = len(response.content)
+                after = len(scraped_content)
+                logger.info("CLEANER: html_bytes=%sB -> body_chars=%s", before, after)
+                logger.info("CLEANER preview:\n%s", scraped_content[:600])
+
+
 
                 # Title precedence: user input > page title > fallback
                 page_title = (cleaned.get("title") or "").strip()
