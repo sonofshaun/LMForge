@@ -21,6 +21,54 @@ from transformers import pipeline
 from django.conf import settings
 from django.conf.urls.static import static
 
+def _final_text_pass(body: str) -> str:
+    if not body:
+        return body
+
+    # 1) Hard cut after the first rail/promo marker
+    markers = [
+        "the latest ai news", "mixture of experts", "newsletter", "subscribe",
+        "related solutions", "related content", "related", "resources",
+        "report", "training", "video", "ebook", "guide", "footnotes",
+        "take the next step", "further reading", "you may also like",
+        "sponsored", "explore the series", "watch all episodes",
+        "explore watsonx.ai", "explore ai solutions"
+    ]
+    low = body.lower()
+    positions = [low.find(m) for m in markers if m in low]
+    if positions:
+        cut = min(p for p in positions if p >= 0)
+        if cut > 120:   # don't cut if the page is basically all promos
+            body = body[:cut].rstrip()
+
+    # 2) Drop header boilerplate before first real paragraph
+    def real_para(s: str) -> bool:
+        s2 = s.strip()
+        return len(s2) >= 120 or len(s2.split()) >= 20
+
+    drop_prefixes = ["authors", "ibm think", "share", "link copied", "subscribe today"]
+    out = []
+    started = False
+    for ln in body.splitlines():
+        low = ln.strip().lower()
+        if not started:
+            if not low or any(low.startswith(p) for p in drop_prefixes):
+                continue
+            if real_para(ln) or ln == ln.title() or ln.isupper():
+                started = True
+                out.append(ln.strip())
+        else:
+            if any(x in low for x in ["subscribe", "link copied"]):
+                continue
+            out.append(ln.strip())
+
+    # 3) Collapse whitespace
+    text = "\n\n".join([l for l in out if l])
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 class ScrapeDataView(APIView):
     def get(self, request):
         url = request.GET.get('url')
@@ -79,6 +127,8 @@ class ScrapeDataView(APIView):
                 cleaned = clean_html_anysite(response.content, url)
                 scraped_content = cleaned["body"].strip()
                 scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
+                scraped_content = _final_text_pass(scraped_content)
+
 
                 # Title precedence: user input > page title > fallback
                 page_title = (cleaned.get("title") or "").strip()
@@ -99,6 +149,7 @@ class ScrapeDataView(APIView):
                 for t in soup(["script","style","meta","noscript"]):
                     t.extract()
                 scraped_content = re.sub(r"\n{3,}", "\n\n", soup.get_text("\n", strip=True))
+                scraped_content = _final_text_pass(scraped_content)
                 user_title = (request.data.get("title") or "").strip()
                 title = user_title or (soup.title.get_text(" ", strip=True) if soup.title else "Scraped Page")
                 raw_html_bytes = response.content
