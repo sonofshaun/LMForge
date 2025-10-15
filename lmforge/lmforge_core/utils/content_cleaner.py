@@ -152,37 +152,40 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
 
     main = _densest_block(soup)
 
-    # --- HARD CUTOFF: remove everything after the first "rail" heading in MAIN ---
+    # --- HARD CUTOFF: nuke the "rail"/promo tail inside MAIN ---
     def _txt(el):
-        return el.get_text(" ", strip=True).lower()
+        try:
+            return el.get_text(" ", strip=True).lower()
+        except Exception:
+            return ""
 
     RAIL_MARKERS = [
-        "the latest ai news", "mixture of experts",
+        "latest ai news", "mixture of experts", "newsletter", "subscribe",
         "related", "related content", "related solutions",
         "resources", "report", "training", "video", "ebook", "guide",
         "footnotes", "take the next step", "further reading",
-        "you may also like", "sponsored", "subscribe"
+        "you may also like", "sponsored"
     ]
 
-    # find first heading in MAIN that looks like a rail marker
-    cut_here = None
-    for h in main.find_all(["h1", "h2", "h3", "h4"]):
-        low = _txt(h)
+    cut_node = None
+    for el in main.descendants:                  # <-- search ANY element, not only headings
+        if not getattr(el, "name", None):
+            continue
+        low = _txt(el)
         if any(m in low for m in RAIL_MARKERS):
-            cut_here = h
+            cut_node = el
             break
 
-    # if we found one, nuke it and everything that follows
-    if cut_here is not None:
-        sib = cut_here
-        while sib is not None:
-            nxt = sib.next_sibling
+    if cut_node is not None:
+        # remove everything from this node to the end of its parent
+        cur = cut_node
+        while cur is not None:
+            nxt = cur.next_sibling
             try:
-                sib.decompose()
+                cur.decompose()
             except Exception:
                 pass
-            sib = nxt
-
+            cur = nxt
 
     # extra sweep within main
     for t in main.find_all(True):
@@ -230,6 +233,42 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
             txt = node.strip()
             if txt:
                 lines.append(txt)
+
+        # --- FRONT TRIM: drop top boilerplate until we hit the first real paragraph ---
+    def _is_real_para(s: str) -> bool:
+        # consider it "real body" if it has 120+ chars or >= 20 words
+        s2 = s.strip()
+        return (len(s2) >= 120) or (len(s2.split()) >= 20)
+
+    leadout = []
+    started = False
+    for ln in lines:
+        if not started:
+            # skip known boilerplate at the top
+            low = ln.strip().lower()
+            if (
+                not ln.strip() or
+                low.startswith("authors") or
+                "share" in low or
+                "link copied" in low or
+                "subscribe" in low or
+                low == "ibm think" or
+                len(low) <= 3
+            ):
+                continue
+            if _is_real_para(ln):
+                started = True
+                leadout.append(ln)
+            else:
+                # keep headings that are likely part of the article title
+                if ln == ln.title() or ln.isupper():
+                    leadout.append(ln)
+                # else drop as preface noise
+        else:
+            leadout.append(ln)
+
+    lines = leadout
+
 
     lines = [_collapse_ws(x) for x in lines]
     lines = _post_filter_lines(lines)            # <-- this MUST be here
