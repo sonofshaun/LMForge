@@ -1,4 +1,5 @@
 import re
+from ..utils.content_cleaner import clean_html_anysite, clean_plaintext_anysite
 import logging
 from ..utils.bs4_cleaner import clean_html_bytes
 
@@ -74,10 +75,11 @@ class ScrapeDataView(APIView):
             file_type = 'html'
 
             try:
-                # Clean to LLM-ready plain text
-                cleaned = clean_html_bytes(response.content, url)
-                scraped_content = (cleaned.get("body") or "").strip()
+                # Use the universal cleaner
+                cleaned = clean_html_anysite(response.content, url)
+                scraped_content = cleaned["body"].strip()
                 scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
+
 
                 # Title precedence: user input > page title > fallback
                 page_title = (cleaned.get("title") or "").strip()
@@ -86,6 +88,10 @@ class ScrapeDataView(APIView):
 
                 # Keep original HTML as bytes (optional but nice to have)
                 raw_html_bytes = response.content
+                # Fallback: if no body text was found, try the plaintext cleaner
+                if not scraped_content:
+                    scraped_content = clean_plaintext_anysite(response.text)
+
 
             except Exception as e:
                 # Never 500 because of the cleaner — fall back to basic soup
