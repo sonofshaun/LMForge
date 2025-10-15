@@ -329,6 +329,48 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
     lines = _post_filter_lines(lines)
     body = _collapse_ws("\n".join(lines))
 
+    # --- TEXT-LEVEL FINAL PASS: guaranteed cleanup ---
+    # 1) Cut off everything after the first rail/promo marker in the text
+    TEXT_RAIL_MARKERS = [
+        "the latest ai news", "mixture of experts", "newsletter", "subscribe",
+        "related", "related content", "related solutions", "resources",
+        "report", "training", "video", "ebook", "guide", "footnotes",
+        "take the next step", "further reading", "you may also like",
+        "sponsored", "explore the series", "watch all episodes",
+        "explore watsonx.ai", "explore ai solutions"
+    ]
+    bl = body.lower()
+    cut_positions = [bl.find(m) for m in TEXT_RAIL_MARKERS if m in bl]
+    if cut_positions:
+        cut_at = min(p for p in cut_positions if p >= 0)
+        if cut_at > 120:   # don't cut if the page is basically only promos
+            body = body[:cut_at].rstrip()
+
+    # 2) Drop top boilerplate lines (authors/share/etc.) that sometimes slip through
+    DROP_PREFIXES = [
+        "authors", "ibm think", "share", "link copied", "subscribe today"
+    ]
+    clean_lines = []
+    started = False
+    for ln in body.splitlines():
+        low = ln.strip().lower()
+        if not started:
+            if not low or any(low.startswith(p) for p in DROP_PREFIXES):
+                continue
+            # start once we see a real paragraph or a heading-y line
+            if len(ln) >= 120 or len(ln.split()) >= 20 or ln == ln.title() or ln.isupper():
+                started = True
+                clean_lines.append(ln.strip())
+        else:
+            # skip stray promo one-liners that appear mid-text
+            if any(p in low for p in ["subscribe", "link copied"]):
+                continue
+            clean_lines.append(ln.strip())
+    body = "\n\n".join([l for l in clean_lines if l])
+
+    # 3) Final whitespace collapse
+    body = _collapse_ws(body)
+
     # --- Metadata ---
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     title = re.sub(r"\s+\|\s+.*$", "", title)
