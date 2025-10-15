@@ -151,6 +151,39 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
             t.decompose()
 
     main = _densest_block(soup)
+
+    # --- HARD CUTOFF: remove everything after the first "rail" heading in MAIN ---
+    def _txt(el):
+        return el.get_text(" ", strip=True).lower()
+
+    RAIL_MARKERS = [
+        "the latest ai news", "mixture of experts",
+        "related", "related content", "related solutions",
+        "resources", "report", "training", "video", "ebook", "guide",
+        "footnotes", "take the next step", "further reading",
+        "you may also like", "sponsored", "subscribe"
+    ]
+
+    # find first heading in MAIN that looks like a rail marker
+    cut_here = None
+    for h in main.find_all(["h1", "h2", "h3", "h4"]):
+        low = _txt(h)
+        if any(m in low for m in RAIL_MARKERS):
+            cut_here = h
+            break
+
+    # if we found one, nuke it and everything that follows
+    if cut_here is not None:
+        sib = cut_here
+        while sib is not None:
+            nxt = sib.next_sibling
+            try:
+                sib.decompose()
+            except Exception:
+                pass
+            sib = nxt
+
+
     # extra sweep within main
     for t in main.find_all(True):
         if _looks_junk(t):
@@ -163,7 +196,6 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
     ]:
         for el in main.select(selector):
             el.decompose()
-
 
     # Convert UL>LI to bullets; unwrap anchors
     for ul in main.find_all("ul"):
@@ -200,8 +232,9 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
                 lines.append(txt)
 
     lines = [_collapse_ws(x) for x in lines]
-    lines = _post_filter_lines(lines)
+    lines = _post_filter_lines(lines)            # <-- this MUST be here
     body = _collapse_ws("\n".join(lines))
+
 
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     title = re.sub(r"\s+\|\s+.*$", "", title)  # drop site suffixes
