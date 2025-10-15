@@ -33,34 +33,43 @@ def _final_text_pass(body: str) -> str:
 
     def is_heading(line: str) -> bool:
         L = line.strip()
-        if not L: 
+        if not L:
             return False
-        # short + Title Case or ALL CAPS → heading-ish
         return (len(L) <= 90) and (L == L.title() or L.isupper())
 
     def is_real_para(line: str) -> bool:
         s = line.strip()
         return len(s) >= 120 or len(s.split()) >= 20
 
-    # ---------- 0) normalize ----------
-    body = collapse_ws(body)
-    lines = body.split("\n")
+    def is_authorish(line: str) -> bool:
+        low = line.lower()
+        return any(x in low for x in ["author", "authors", "staff", "editor", "by ", "updated", "published"])
 
-    # ---------- 1) trim top boilerplate ----------
-    DROP_PREFIXES = ["authors", "ibm think", "share", "link copied", "subscribe today"]
+    body = collapse_ws(body)
+    raw_lines = [l.strip() for l in body.split("\n")]
+
+    # ---------- 1) trim top boilerplate to first real heading/paragraph ----------
     out = []
     started = False
-    for ln in lines:
-        low = ln.strip().lower()
+    for ln in raw_lines:
+        if not ln:
+            continue
         if not started:
-            if (not low) or any(low.startswith(p) for p in DROP_PREFIXES):
+            if is_authorish(ln) or ln.lower() in {"ibm think", "share", "link copied", "subscribe today"}:
                 continue
             if is_real_para(ln) or is_heading(ln):
                 started = True
-                out.append(ln.strip())
+                out.append(ln)
+            else:
+                # keep only if it *looks* like the article title (short heading)
+                if is_heading(ln):
+                    started = True
+                    out.append(ln)
+                else:
+                    continue
         else:
-            out.append(ln.strip())
-    lines = [l for l in out if l]
+            out.append(ln)
+    lines = out
 
     # ---------- 2) remove MID-PAGE promo blocks only ----------
     MIDPAGE_MARKERS = [
@@ -68,20 +77,18 @@ def _final_text_pass(body: str) -> str:
         "watch all episodes", "explore the series"
     ]
     cleaned = []
-    skip = False
-    for i, ln in enumerate(lines):
+    skipping = False
+    for ln in lines:
         low = ln.lower()
-        if not skip and any(m in low for m in MIDPAGE_MARKERS):
-            # start skipping this promo chunk
-            skip = True
+        if not skipping and any(m in low for m in MIDPAGE_MARKERS):
+            skipping = True
             continue
-        if skip:
-            # stop skipping at the next headingish line (new section),
-            # then do NOT include the marker block.
+        if skipping:
+            # stop skipping when next heading-ish line appears
             if is_heading(ln):
-                skip = False
+                skipping = False
                 cleaned.append(ln)
-            # else keep skipping
+            # else skip lines inside promo slab
             continue
         cleaned.append(ln)
     lines = cleaned
@@ -93,29 +100,40 @@ def _final_text_pass(body: str) -> str:
         "take the next step", "further reading", "you may also like",
         "sponsored", "explore watsonx.ai", "explore ai solutions"
     ]
-    tail_start = None
+    tail_idx = None
     for i, ln in enumerate(lines):
         low = ln.lower()
         if any(m in low for m in TAIL_MARKERS):
-            tail_start = i
+            tail_idx = i
             break
-    if tail_start is not None:
-        lines = lines[:tail_start]
+    if tail_idx is not None:
+        lines = lines[:tail_idx]
 
-    # ---------- 4) final whitespace + dedupe blank lines ----------
-    final = []
-    blank = False
+    # ---------- 4) stitch short lines into previous paragraph ----------
+    stitched = []
     for ln in lines:
-        L = ln.strip()
-        if not L:
-            if not blank:
-                final.append("")
-                blank = True
+        if not stitched:
+            stitched.append(ln)
+            continue
+        prev = stitched[-1]
+        if (len(ln.split()) < 6  # likely broken fragment
+            and not is_heading(ln)
+            and not prev.endswith((".", "!", "?", ":", ";"))
+        ):
+            stitched[-1] = (prev + " " + ln).strip()
         else:
-            final.append(L)
-            blank = False
+            stitched.append(ln)
+    lines = stitched
 
-    return collapse_ws("\n".join(final))
+    # ---------- 5) dedupe consecutive identical headings ----------
+    final = []
+    for ln in lines:
+        if final and is_heading(ln) and final[-1].lower() == ln.lower():
+            continue
+        final.append(ln)
+
+    return collapse_ws("\n\n".join(final))
+
 
 
 class ScrapeDataView(APIView):
@@ -173,7 +191,7 @@ class ScrapeDataView(APIView):
 
             try:
                 # Use the universal cleaner
-                cleaned = clean_html_anysite(response.content, url)
+                cleaned = clean_html_bytes(response.content, url)
                 scraped_content = cleaned["body"].strip()
                 scraped_content = re.sub(r"\n{3,}", "\n\n", scraped_content)
                 scraped_content = _final_text_pass(scraped_content)
