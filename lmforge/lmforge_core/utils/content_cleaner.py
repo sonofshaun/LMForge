@@ -10,19 +10,20 @@ _MANY_NL = re.compile(r"\n{3,}")
 
 # Headings/phrases that typically mean "end of real article"
 _CUTOFF_PHRASES = [
-    "the latest ai news", "mixture of experts",
-    "related", "related content", "related solutions",
-    "resources", "report", "training", "video", "ebook", "guide",
-    "footnotes", "take the next step", "further reading",
-    "you may also like", "sponsored"
+    "latest ai news", "mixture of experts", "related", "related content",
+    "related solutions", "resources", "report", "training", "video",
+    "ebook", "guide", "footnotes", "take the next step",
+    "further reading", "you may also like", "sponsored", "newsletter",
+    "subscribe"
 ]
 
-# Lines that are almost always chrome/boilerplate
 _NOISE_PHRASES = [
     "authors", "ibm think", "share", "link copied", "subscribe",
-    "watch all episodes", "read the guide", "read the ebook",
-    "explore the series", "explore watsonx.ai", "explore ai solutions"
+    "watch all episodes", "the latest ai news", "mixture of experts",
+    "ibm ai academy", "explore the series", "read the report",
+    "read the ebook", "read the guide"
 ]
+
 
 # Class/id/role hints for non-content chrome
 _JUNK_HINTS = [
@@ -152,7 +153,7 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
 
     main = _densest_block(soup)
 
-    # --- HARD CUTOFF: nuke the "rail"/promo tail inside MAIN ---
+    # --- HARD CUTOFF: delete rails/promos starting at the nearest child of MAIN ---
     def _txt(el):
         try:
             return el.get_text(" ", strip=True).lower()
@@ -167,25 +168,31 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
         "you may also like", "sponsored"
     ]
 
-    cut_node = None
-    for el in main.descendants:                  # <-- search ANY element, not only headings
-        if not getattr(el, "name", None):
-            continue
-        low = _txt(el)
-        if any(m in low for m in RAIL_MARKERS):
-            cut_node = el
-            break
+    def _first_marker_main_child(main):
+        for el in main.descendants:                     # search ANY tag
+            if not getattr(el, "name", None):
+                continue
+            if not el.get_text(strip=True):
+                continue
+            if any(m in _txt(el) for m in RAIL_MARKERS):
+                # climb to the nearest ancestor that is a DIRECT child of MAIN
+                anc = el
+                while anc is not None and anc.parent is not main:
+                    anc = anc.parent
+                return anc or el
+        return None
 
-    if cut_node is not None:
-        # remove everything from this node to the end of its parent
-        cur = cut_node
-        while cur is not None:
-            nxt = cur.next_sibling
+    cut = _first_marker_main_child(main)
+    if cut is not None:
+        # remove that main-child and all following siblings under MAIN
+        node = cut
+        while node is not None:
+            nxt = node.next_sibling
             try:
-                cur.decompose()
+                node.decompose()
             except Exception:
                 pass
-            cur = nxt
+            node = nxt
 
     # extra sweep within main
     for t in main.find_all(True):
