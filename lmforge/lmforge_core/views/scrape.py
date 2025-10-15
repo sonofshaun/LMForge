@@ -38,7 +38,8 @@ def _final_text_pass(body: str) -> str:
     positions = [low.find(m) for m in markers if m in low]
     if positions:
         cut = min(p for p in positions if p >= 0)
-        if cut > 120:   # don't cut if the page is basically all promos
+        # Only cut if the marker occurs *well after* the intro
+        if cut > len(body) * 0.25:
             body = body[:cut].rstrip()
 
     # 2) Drop header boilerplate before first real paragraph
