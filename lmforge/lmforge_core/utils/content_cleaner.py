@@ -154,9 +154,57 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
         c.extract()
 
     # --- Identify the densest content block ---
-    main = _densest_block(soup)
+    main = _densest_block(soup) 
     if not main:
         main = soup.body or soup
+
+    # 1) INLINE REMOVALS: delete obvious promo/meta blocks anywhere in MAIN
+    INLINE_NOISE_PHRASES = [
+        "the latest ai news", "subscribe today", "watch all episodes",
+        "link copied", "authors", "ibm think"
+    ]
+    for txtnode in list(main.find_all(string=True)):
+        low = str(txtnode).strip().lower()
+        if not low:
+            continue
+        if any(p in low for p in INLINE_NOISE_PHRASES):
+            # climb to a reasonable container, but not the whole MAIN
+            anc = txtnode.parent
+            # stop climbing at direct child of MAIN or at semantic blocks
+            stop_tags = {"section", "article", "div"}
+            while anc and anc.parent is not main and anc.name not in stop_tags:
+                anc = anc.parent
+            try:
+                (anc or txtnode.parent).decompose()
+            except Exception:
+                pass
+
+    # 2) CHILD-LEVEL CUTOFF: if any *direct child* looks like a rail, remove it and everything after it
+    RAIL_MARKERS = [
+        "latest ai news", "mixture of experts", "newsletter", "subscribe",
+        "related", "related content", "related solutions", "resources",
+        "report", "training", "video", "ebook", "guide",
+        "footnotes", "take the next step", "further reading",
+        "you may also like", "sponsored"
+    ]
+    children = list(main.children)
+    cut_index = None
+    for i, ch in enumerate(children):
+        if not getattr(ch, "name", None):
+            continue
+        text = ch.get_text(" ", strip=True).lower() if ch else ""
+        if any(m in text for m in RAIL_MARKERS):
+            cut_index = i
+            break
+
+    if cut_index is not None:
+        # delete the matched child and all following siblings
+        for ch in children[cut_index:]:
+            try:
+                ch.decompose()
+            except Exception:
+                pass
+
 
     # --- Nuke sidebar / rail / ads containers ---
     junk_selectors = [
