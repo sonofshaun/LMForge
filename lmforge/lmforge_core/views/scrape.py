@@ -35,6 +35,7 @@ def _final_text_pass(body: str) -> str:
         L = line.strip()
         if not L:
             return False
+        # Short + Title Case or ALL CAPS → likely heading
         return (len(L) <= 90) and (L == L.title() or L.isupper())
 
     def is_real_para(line: str) -> bool:
@@ -45,33 +46,30 @@ def _final_text_pass(body: str) -> str:
         low = line.lower()
         return any(x in low for x in ["author", "authors", "staff", "editor", "by ", "updated", "published"])
 
+    # ---------- 0) normalize ----------
     body = collapse_ws(body)
-    raw_lines = [l.strip() for l in body.split("\n")]
+    lines = [l.strip() for l in body.split("\n")]
 
     # ---------- 1) trim top boilerplate to first real heading/paragraph ----------
     out = []
     started = False
-    for ln in raw_lines:
+    for ln in lines:
         if not ln:
             continue
         if not started:
             if is_authorish(ln) or ln.lower() in {"ibm think", "share", "link copied", "subscribe today"}:
                 continue
-            if is_real_para(ln) or is_heading(ln):
+            # start when we hit a heading-ish line or a real paragraph
+            if is_heading(ln) or is_real_para(ln) or len(ln.split()) >= 5:
                 started = True
                 out.append(ln)
             else:
-                # keep only if it *looks* like the article title (short heading)
-                if is_heading(ln):
-                    started = True
-                    out.append(ln)
-                else:
-                    continue
+                continue
         else:
             out.append(ln)
     lines = out
 
-    # ---------- 2) remove MID-PAGE promo blocks only ----------
+    # ---------- 2) remove MID-PAGE promo blocks only (don’t cut rest) ----------
     MIDPAGE_MARKERS = [
         "the latest ai news", "mixture of experts", "subscribe today",
         "watch all episodes", "explore the series"
@@ -84,11 +82,10 @@ def _final_text_pass(body: str) -> str:
             skipping = True
             continue
         if skipping:
-            # stop skipping when next heading-ish line appears
+            # stop skipping at next heading-like line (new section)
             if is_heading(ln):
                 skipping = False
                 cleaned.append(ln)
-            # else skip lines inside promo slab
             continue
         cleaned.append(ln)
     lines = cleaned
@@ -104,37 +101,61 @@ def _final_text_pass(body: str) -> str:
     for i, ln in enumerate(lines):
         low = ln.lower()
         if any(m in low for m in TAIL_MARKERS):
-            tail_idx = i
-            break
+            # only treat it as tail if it happens after the first quarter of the text
+            if i > max(3, int(len(lines) * 0.25)):
+                tail_idx = i
+                break
     if tail_idx is not None:
         lines = lines[:tail_idx]
 
-    # ---------- 4) stitch short lines into previous paragraph ----------
-    stitched = []
+    # ---------- 4) REBUILD PARAGRAPHS (fix split one-word lines) ----------
+    # group into blocks separated by blank lines; join internal lines with spaces
+    blocks = []
+    cur = []
     for ln in lines:
-        if not stitched:
-            stitched.append(ln)
-            continue
-        prev = stitched[-1]
-        if (len(ln.split()) < 6  # likely broken fragment
-            and not is_heading(ln)
-            and not prev.endswith((".", "!", "?", ":", ";"))
-        ):
-            stitched[-1] = (prev + " " + ln).strip()
+        if not ln.strip():
+            if cur:
+                blocks.append(cur); cur = []
         else:
-            stitched.append(ln)
-    lines = stitched
+            cur.append(ln)
+    if cur:
+        blocks.append(cur)
 
-    # ---------- 5) dedupe consecutive identical headings ----------
-    final = []
-    for ln in lines:
-        if final and is_heading(ln) and final[-1].lower() == ln.lower():
+    rebuilt = []
+    for blk in blocks:
+        # if mostly bullets, keep one item per line
+        bullet_like = sum(1 for l in blk if l.lstrip().startswith(("- ", "• "))) >= max(1, int(0.6 * len(blk)))
+        if bullet_like:
+            # normalize bullets to "- " and keep
+            for l in blk:
+                L = l.lstrip()
+                rebuilt.append(L if L.startswith(("- ", "• ")) else f"- {L}")
+            rebuilt.append("")
             continue
-        final.append(ln)
 
-    return collapse_ws("\n\n".join(final))
+        # if single-line heading block, keep as its own block
+        if len(blk) == 1 and is_heading(blk[0]):
+            rebuilt.append(blk[0]); rebuilt.append(""); continue
 
+        # otherwise, join lines into one paragraph
+        para = " ".join(blk)
+        # fix stray commas/spacing caused by line breaks
+        para = re.sub(r"\s+,", ",", para)
+        para = re.sub(r",\s+", ", ", para)
+        rebuilt.append(para)
+        rebuilt.append("")
 
+    body = "\n".join(rebuilt).strip()
+
+    # ---------- 5) remove duplicate consecutive headings & collapse whitespace ----------
+    final_lines = []
+    for ln in body.split("\n"):
+        if final_lines and is_heading(ln) and final_lines[-1].lower() == ln.lower():
+            continue
+        final_lines.append(ln.strip())
+
+    body = collapse_ws("\n".join(final_lines))
+    return body
 
 class ScrapeDataView(APIView):
     def get(self, request):
