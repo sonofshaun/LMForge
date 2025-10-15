@@ -25,49 +25,97 @@ def _final_text_pass(body: str) -> str:
     if not body:
         return body
 
-    # 1) Hard cut after the first rail/promo marker
-    markers = [
-        "the latest ai news", "mixture of experts", "newsletter", "subscribe",
-        "related solutions", "related content", "related", "resources",
-        "report", "training", "video", "ebook", "guide", "footnotes",
-        "take the next step", "further reading", "you may also like",
-        "sponsored", "explore the series", "watch all episodes",
-        "explore watsonx.ai", "explore ai solutions"
-    ]
-    low = body.lower()
-    positions = [low.find(m) for m in markers if m in low]
-    if positions:
-        cut = min(p for p in positions if p >= 0)
-        # Only cut if the marker occurs *well after* the intro
-        if cut > len(body) * 0.25:
-            body = body[:cut].rstrip()
+    # ---------- helpers ----------
+    def collapse_ws(s: str) -> str:
+        s = re.sub(r"[ \t]+", " ", s)
+        s = re.sub(r"\n{3,}", "\n\n", s)
+        return s.strip()
 
-    # 2) Drop header boilerplate before first real paragraph
-    def real_para(s: str) -> bool:
-        s2 = s.strip()
-        return len(s2) >= 120 or len(s2.split()) >= 20
+    def is_heading(line: str) -> bool:
+        L = line.strip()
+        if not L: 
+            return False
+        # short + Title Case or ALL CAPS → heading-ish
+        return (len(L) <= 90) and (L == L.title() or L.isupper())
 
-    drop_prefixes = ["authors", "ibm think", "share", "link copied", "subscribe today"]
+    def is_real_para(line: str) -> bool:
+        s = line.strip()
+        return len(s) >= 120 or len(s.split()) >= 20
+
+    # ---------- 0) normalize ----------
+    body = collapse_ws(body)
+    lines = body.split("\n")
+
+    # ---------- 1) trim top boilerplate ----------
+    DROP_PREFIXES = ["authors", "ibm think", "share", "link copied", "subscribe today"]
     out = []
     started = False
-    for ln in body.splitlines():
+    for ln in lines:
         low = ln.strip().lower()
         if not started:
-            if not low or any(low.startswith(p) for p in drop_prefixes):
+            if (not low) or any(low.startswith(p) for p in DROP_PREFIXES):
                 continue
-            if real_para(ln) or ln == ln.title() or ln.isupper():
+            if is_real_para(ln) or is_heading(ln):
                 started = True
                 out.append(ln.strip())
         else:
-            if any(x in low for x in ["subscribe", "link copied"]):
-                continue
             out.append(ln.strip())
+    lines = [l for l in out if l]
 
-    # 3) Collapse whitespace
-    text = "\n\n".join([l for l in out if l])
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    # ---------- 2) remove MID-PAGE promo blocks only ----------
+    MIDPAGE_MARKERS = [
+        "the latest ai news", "mixture of experts", "subscribe today",
+        "watch all episodes", "explore the series"
+    ]
+    cleaned = []
+    skip = False
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        if not skip and any(m in low for m in MIDPAGE_MARKERS):
+            # start skipping this promo chunk
+            skip = True
+            continue
+        if skip:
+            # stop skipping at the next headingish line (new section),
+            # then do NOT include the marker block.
+            if is_heading(ln):
+                skip = False
+                cleaned.append(ln)
+            # else keep skipping
+            continue
+        cleaned.append(ln)
+    lines = cleaned
+
+    # ---------- 3) cut TAIL rails from first tail marker to end ----------
+    TAIL_MARKERS = [
+        "related", "related content", "related solutions", "resources",
+        "report", "training", "video", "ebook", "guide", "footnotes",
+        "take the next step", "further reading", "you may also like",
+        "sponsored", "explore watsonx.ai", "explore ai solutions"
+    ]
+    tail_start = None
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        if any(m in low for m in TAIL_MARKERS):
+            tail_start = i
+            break
+    if tail_start is not None:
+        lines = lines[:tail_start]
+
+    # ---------- 4) final whitespace + dedupe blank lines ----------
+    final = []
+    blank = False
+    for ln in lines:
+        L = ln.strip()
+        if not L:
+            if not blank:
+                final.append("")
+                blank = True
+        else:
+            final.append(L)
+            blank = False
+
+    return collapse_ws("\n".join(final))
 
 
 class ScrapeDataView(APIView):
