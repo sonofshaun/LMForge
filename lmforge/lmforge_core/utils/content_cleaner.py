@@ -8,16 +8,20 @@ from urllib.parse import urlparse
 _WS = re.compile(r"[ \t]+")
 _MANY_NL = re.compile(r"\n{3,}")
 
-# Sections that usually mark the end of real content across many sites
-_CUTOFF_HEADINGS = [
-    "related", "resources", "report", "training", "video", "ebook", "guide",
-    "tools", "newsletter", "subscribe", "footnotes", "further reading",
-    "take the next step", "you may also like", "sponsored"
+# Headings/phrases that typically mean "end of real article"
+_CUTOFF_PHRASES = [
+    "the latest ai news", "mixture of experts",
+    "related", "related content", "related solutions",
+    "resources", "report", "training", "video", "ebook", "guide",
+    "footnotes", "take the next step", "further reading",
+    "you may also like", "sponsored"
 ]
 
-# Junk lines commonly found above/below the article body
-_BAD_LINE_PREFIXES = [
-    "authors", "share", "link copied", "subscribe", "comments", "disclaimer",
+# Lines that are almost always chrome/boilerplate
+_NOISE_PHRASES = [
+    "authors", "ibm think", "share", "link copied", "subscribe",
+    "watch all episodes", "read the guide", "read the ebook",
+    "explore the series", "explore watsonx.ai", "explore ai solutions"
 ]
 
 # Class/id/role hints for non-content chrome
@@ -28,6 +32,7 @@ _JUNK_HINTS = [
     "related", "recommended", "outbrain", "taboola", "toc", "table-of-contents",
     "comments", "comment", "discuss", "survey"
 ]
+
 
 def _collapse_ws(s: str) -> str:
     s = _WS.sub(" ", s)
@@ -58,37 +63,80 @@ def _densest_block(soup: BeautifulSoup):
             best, score = c, sc
     return best or soup
 
-def _post_filter_lines(lines):
-    # Drop junky single-number footnotes, chrome, etc.
-    def bad(line: str) -> bool:
-        low = line.strip().lower()
-        if not low: return False
-        if len(low) <= 3 and low.isdigit():  # "1", "2"
+def _is_heading_like(s: str) -> bool:
+    # Short-ish, Title Case or ALL CAPS → likely a heading
+    if len(s) <= 90:
+        if s == s.title() or s.isupper():
             return True
-        return any(low.startswith(p) for p in _BAD_LINE_PREFIXES)
+    return False
 
-    lines = [ln for ln in lines if not bad(ln)]
+def _post_filter_lines(lines):
+    # Normalize for comparisons
+    def norm(s: str) -> str:
+        s = s.strip().lower()
+        s = " ".join(s.split())
+        return s
 
-    # Cut at first obvious non-article section
-    def cutoff(line: str) -> bool:
-        low = line.strip().lower()
-        return any(low.startswith(h) for h in _CUTOFF_HEADINGS)
+    def looks_like_footnote_number(s: str) -> bool:
+        ss = s.strip()
+        return ss.isdigit() and len(ss) <= 2
 
-    trimmed = []
+    def has_any(hay: str, needles) -> bool:
+        low = norm(hay)
+        return any(needle in low for needle in needles)
+
+    out = []
+    seen_heads = set()
+    cutoff_hit = False
+
     for ln in lines:
-        if cutoff(ln):
-            break
-        trimmed.append(ln)
-
-    # Deduplicate exact headings and short repeats
-    seen = set(); out = []
-    for ln in trimmed:
-        key = ln.strip().lower()
-        if key in seen:
+        if not ln:
+            out.append(ln)
             continue
-        seen.add(key)
+
+        n = norm(ln)
+
+        # Cut at the first "rail" section
+        if has_any(n, _CUTOFF_PHRASES):
+            cutoff_hit = True
+            break
+
+        # Drop pure footnote markers like "1", "2"
+        if looks_like_footnote_number(ln):
+            continue
+
+        # Drop common boilerplate
+        if has_any(n, _NOISE_PHRASES):
+            continue
+
+        # Drop very short non-heading lines (leftover nav crumbs)
+        word_count = len(n.split())
+        if word_count < 3 and not _is_heading_like(ln):
+            continue
+
+        # Deduplicate exact headings/short blurbs
+        if _is_heading_like(ln):
+            key = n
+            if key in seen_heads:
+                continue
+            seen_heads.add(key)
+
         out.append(ln)
-    return out
+
+    # Collapse multiple blank lines
+    compact = []
+    blank = False
+    for ln in out:
+        if ln.strip():
+            compact.append(ln)
+            blank = False
+        else:
+            if not blank:
+                compact.append("")
+                blank = True
+
+    return compact
+
 
 def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
     soup = BeautifulSoup(html_bytes, "html.parser")
@@ -107,6 +155,15 @@ def clean_html_anysite(html_bytes: bytes, url: str) -> dict:
     for t in main.find_all(True):
         if _looks_junk(t):
             t.decompose()
+    # Remove common side-rails/promos if present
+    for selector in [
+        "[role='complementary']",
+        "[data-testid='rail']",
+        ".related-content", ".recommended", ".promo", ".newsletter"
+    ]:
+        for el in main.select(selector):
+            el.decompose()
+
 
     # Convert UL>LI to bullets; unwrap anchors
     for ul in main.find_all("ul"):
